@@ -50,6 +50,12 @@ class plgVmPaymentOrboni extends vmPSPlugin
      */
     const REUSE_MIN_SECONDS = 300;
 
+    /**
+     * The buyer's last order sent to pay and its pages, in their session:
+     * VirtueMart may delete it, with this plugin's row, and make it again.
+     */
+    const LAST_ORDER = 'orboni_vm.order';
+
     /** Orders the cron reads per call. */
     const CRON_BATCH = 50;
 
@@ -186,6 +192,11 @@ class plgVmPaymentOrboni extends vmPSPlugin
         $cart->_dataValidated = false;
         $cart->setCartIntoSession();
 
+        if (isset($result['error']) && ! empty($result['keep'])) {
+            // Its pages could not be read: one may be paid, so the order is left as it is.
+            $app->enqueueMessage($result['error'], 'error');
+            $app->redirect(Route::_('index.php?option=com_virtuemart&view=cart', false));
+        }
         if (isset($result['error'])) {
             $orderId = (int) $order['details']['BT']->virtuemart_order_id;
             VmModel::getModel('orders')->updateStatusForOneOrder($orderId, [
@@ -202,16 +213,37 @@ class plgVmPaymentOrboni extends vmPSPlugin
 
     /**
      * Where the buyer goes: `url` (the payment page, or the return page of an
-     * order already paid), or `error`, a sentence for them.
+     * order already paid), or `error`, a sentence for them (with `keep` when
+     * the order must stay as it is).
      *
      * @param  array<string, mixed>  $order
-     * @return array{url?: string, error?: string}
+     * @return array{url?: string, error?: string, keep?: bool}
      */
     private function paymentPage($method, array $order): array
     {
         $bt = $order['details']['BT'];
         $orderId = (int) $bt->virtuemart_order_id;
         $unavailable = Text::_('PLG_VMPAYMENT_ORBONI_ERROR_UNAVAILABLE');
+
+        // Confirmed again: any of the order's pages may have been paid meanwhile, its webhook lost.
+        $record = Records::get($orderId) ?: Records::adopt($orderId, (array) Factory::getApplication()->getSession()->get(self::LAST_ORDER, []), [
+            'order_number' => (string) $bt->order_number,
+            'virtuemart_paymentmethod_id' => (int) $bt->virtuemart_paymentmethod_id,
+            'payment_name' => $this->renderPluginName($method),
+            'left_status' => (string) $bt->order_status,
+        ]);
+        if ($record !== null && $record['sessions'] !== []) {
+            if (in_array((new Sync($this))->check($orderId), [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true)) {
+                return ['error' => Text::_('PLG_VMPAYMENT_ORBONI_ERROR_CHECK'), 'keep' => true];
+            }
+            $record = Records::get($orderId);
+        }
+        if ($record !== null && $record['paid_session'] !== '' && $record['token'] !== '') {
+            return ['url' => $this->returnUrl($method, $bt, (string) $record['token'])];
+        }
+        if ($record === null) {
+            $record = Records::DEFAULTS;
+        }
 
         [$amount, $currency] = $this->due($bt, $method);
         if (! Currencies::supports($currency)) {
@@ -225,14 +257,6 @@ class plgVmPaymentOrboni extends vmPSPlugin
             return ['error' => $unavailable];
         }
 
-        $record = Records::get($orderId);
-        if ($record === null) {
-            $record = Records::DEFAULTS;
-        }
-        if ($record['paid_session'] !== '' && $record['token'] !== '') {
-            return ['url' => $this->returnUrl($method, $bt, (string) $record['token'])];
-        }
-
         $api = new Api($secret);
 
         // Confirmed again for the same amount: the page still open is reused,
@@ -241,6 +265,8 @@ class plgVmPaymentOrboni extends vmPSPlugin
             try {
                 $session = $api->getSession((string) $record['session_id']);
                 if (self::reusable($session)) {
+                    $this->remember($orderId);
+
                     return ['url' => (string) $session['url']];
                 }
             } catch (ApiException $e) {
@@ -277,9 +303,12 @@ class plgVmPaymentOrboni extends vmPSPlugin
         } catch (ApiException $e) {
             $this->log(sprintf('Order %d: Orboni refused a session (%s): %s', $orderId, $e->type, $e->getMessage()), true);
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
-            if ($e->type === 'amount_too_small' || ($e->type === 'invalid_request_error' && $e->param === 'amount')) {
+            // Below the least Orboni takes (a network's minimum), or worth under $1 or over the most in another currency.
+            if ($e->type === 'amount_too_small') {
                 return ['error' => Text::_('PLG_VMPAYMENT_ORBONI_ERROR_MINIMUM')];
+            }
+            if ($e->type === 'invalid_request_error' && $e->param === 'amount') {
+                return ['error' => Text::_('PLG_VMPAYMENT_ORBONI_ERROR_AMOUNT')];
             }
 
             return ['error' => $unavailable];
@@ -292,22 +321,38 @@ class plgVmPaymentOrboni extends vmPSPlugin
         }
 
         $expires = isset($session['expires_at']) && (int) $session['expires_at'] > 0 ? (int) $session['expires_at'] : time() + 3600;
-        $sessions = $record['sessions'];
-        $sessions[] = $session['id'];
-        Records::save($orderId, [
+        (new Sync($this))->addPage($orderId, $session['id'], [
             'payment_order_total' => $amount / (10 ** Currencies::decimals($currency)),
             'payment_currency' => $currency,
             'session_id' => $session['id'],
-            'sessions' => $sessions,
             'amount' => $amount,
             'attempt' => $attempt,
             'expires_at' => $expires,
             'checked_at' => time() - Sync::RECHECK_SECONDS + 600,
+            'left_status' => (string) $bt->order_status,
         ]);
         VmModel::getModel('orders')->_updateOrderHist($orderId, (string) $bt->order_status, 0, Text::sprintf('PLG_VMPAYMENT_ORBONI_NOTE_SENT', $session['id']));
         $this->log(sprintf('Order %d: session %s for %s.', $orderId, $session['id'], Currencies::format($amount, $currency)));
+        $this->remember($orderId);
 
         return ['url' => $session['url']];
+    }
+
+    /** The order and its pages, kept in the buyer's session ({@see LAST_ORDER}). */
+    private function remember(int $orderId)
+    {
+        $record = Records::get($orderId);
+        if ($record !== null) {
+            Factory::getApplication()->getSession()->set(self::LAST_ORDER, [
+                'order' => $orderId,
+                'sessions' => $record['sessions'],
+                'token' => (string) $record['token'],
+                'order_ids' => $record['order_ids'],
+                'amount' => (int) $record['amount'],
+                'payment_currency' => (string) $record['payment_currency'],
+                'expires_at' => (int) $record['expires_at'],
+            ]);
+        }
     }
 
     /**
@@ -344,9 +389,9 @@ class plgVmPaymentOrboni extends vmPSPlugin
     }
 
     /**
-     * The buyer is back from the payment page: the session is read once, so
-     * the order is right even before the webhook comes (or without one), and
-     * the page says where the payment stands.
+     * The buyer is back from the payment page: the order's pages are read
+     * back, so the order is right even before the webhook comes (or without
+     * one), and the page says where the payment stands.
      */
     public function plgVmOnPaymentResponseReceived(&$html, &$paymentResponse = null)
     {
@@ -358,9 +403,13 @@ class plgVmPaymentOrboni extends vmPSPlugin
             return null;
         }
 
-        $orderId = (int) VirtueMartModelOrders::getOrderIdByOrderNumber(vRequest::getString('on', ''));
-        $record = $orderId > 0 ? Records::get($orderId) : null;
         $key = vRequest::getString('key', '');
+        $orderId = (int) VirtueMartModelOrders::getOrderIdByOrderNumber(vRequest::getString('on', ''));
+        if ($orderId === 0) {
+            // A page of an order VirtueMart made again with another number: the row that took it over.
+            $orderId = Records::byToken($key);
+        }
+        $record = $orderId > 0 ? Records::get($orderId) : null;
         if ($record === null || $record['token'] === '' || ! hash_equals((string) $record['token'], $key)) {
             $paymentResponse = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_TITLE_WAITING');
             $html = '<p>'.htmlspecialchars(Text::_('PLG_VMPAYMENT_ORBONI_RETURN_UNKNOWN'), ENT_QUOTES, 'UTF-8').'</p>';
@@ -368,23 +417,23 @@ class plgVmPaymentOrboni extends vmPSPlugin
             return true;
         }
 
-        $session = [];
-        $secret = trim((string) $method->secret_key);
-        if ($secret !== '' && $record['session_id'] !== '') {
-            try {
-                $session = (new Api($secret))->getSession((string) $record['session_id']);
-                if ($record['paid_session'] === '') {
-                    (new Sync($this))->applyLocked($orderId, $session);
-                    $record = Records::get($orderId);
-                }
-            } catch (ApiException $e) {
-                $this->log(sprintf('Order %d: could not read session %s: %s', $orderId, $record['session_id'], $e->getMessage()), true);
+        // Every page of the order read back: the buyer may have paid an older one.
+        $sync = new Sync($this);
+        $unchecked = in_array($sync->check($orderId), [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true);
+        $record = Records::get($orderId) ?: $record;
+        $session = isset($sync->read[$record['session_id']]) ? $sync->read[$record['session_id']] : [];
+        $payment = '';
+        foreach ($sync->read as $page) {
+            $one = isset($page['payment_status']) ? (string) $page['payment_status'] : '';
+            // A page paid that has not paid the order (it costs more now): the store is checking it.
+            $one = $one === 'paid' ? 'held' : $one;
+            if ($one === 'processing' || ($one === 'held' && $payment === '')) {
+                $payment = $one;
             }
         }
 
         $order = VmModel::getModel('orders')->getOrder($orderId);
         $bt = $order['details']['BT'];
-        $payment = isset($session['payment_status']) ? (string) $session['payment_status'] : '';
         $open = isset($session['status'], $session['url']) && $session['status'] === 'open' && is_string($session['url']);
         $orderLink = Route::_('index.php?option=com_virtuemart&view=orders&layout=details&order_number='.rawurlencode((string) $bt->order_number)
             .'&order_pass='.rawurlencode((string) $bt->order_pass), false);
@@ -397,13 +446,18 @@ class plgVmPaymentOrboni extends vmPSPlugin
             $message = Text::_($record['paid_session'] !== '' ? 'PLG_VMPAYMENT_ORBONI_RETURN_PAID'
                 : ($payment === 'held' ? 'PLG_VMPAYMENT_ORBONI_RETURN_HELD' : 'PLG_VMPAYMENT_ORBONI_RETURN_PROCESSING'));
             $links[] = [$orderLink, vmText::_('COM_VIRTUEMART_ORDER_VIEW_ORDER')];
+        } elseif ($unchecked || $session === []) {
+            // Not read back just now: the buyer may have paid, so nothing sends them to pay again.
+            $paymentResponse = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_TITLE_WAITING');
+            $message = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_UNREAD');
+            $links[] = [$orderLink, vmText::_('COM_VIRTUEMART_ORDER_VIEW_ORDER')];
         } elseif ($open) {
             $paymentResponse = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_TITLE_WAITING');
             $message = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_OPEN');
             $links[] = [(string) $session['url'], Text::_('PLG_VMPAYMENT_ORBONI_RETURN_TO_PAYMENT')];
         } else {
             $paymentResponse = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_TITLE_CLOSED');
-            $message = Text::_($session === [] ? 'PLG_VMPAYMENT_ORBONI_RETURN_UNREAD' : 'PLG_VMPAYMENT_ORBONI_RETURN_CLOSED');
+            $message = Text::_('PLG_VMPAYMENT_ORBONI_RETURN_CLOSED');
             $links[] = [Route::_('index.php?option=com_virtuemart&view=cart', false), Text::_('PLG_VMPAYMENT_ORBONI_RETURN_TO_CART')];
         }
 
@@ -444,7 +498,9 @@ class plgVmPaymentOrboni extends vmPSPlugin
      * sends every event of a project to each of its endpoints, and a non-2xx
      * would be sent again for days); 401 for a bad signature; 400 for a body
      * that is no event; 503 while the store cannot decide yet (no signing
-     * secret saved, Orboni not answering, the order busy) — Orboni retries.
+     * secret saved, Orboni not answering, the order busy, VirtueMart not
+     * saving it all) — Orboni retries, and the event is taken only once the
+     * order has it.
      */
     private function webhook()
     {
@@ -491,33 +547,25 @@ class plgVmPaymentOrboni extends vmPSPlugin
             $this->answer(200, 'ignored');
         }
 
-        $orderId = (int) $reference;
-        $record = Records::get($orderId);
-        $method = $record !== null ? $this->method((int) $record['virtuemart_paymentmethod_id']) : null;
-        if ($record === null || ! in_array($id, $record['sessions'], true) || $method === null) {
+        // The order the page was made for, or the one VirtueMart made again from it.
+        $orderId = Records::orderOf($id, (int) $reference);
+        if ($orderId === 0) {
             $this->log(sprintf('Webhook %s for session %s: no order of this store has it.', $type, $id));
             $this->answer(200, 'ignored');
         }
 
-        try {
-            $session = (new Api(trim((string) $method->secret_key)))->getSession($id);
-        } catch (ApiException $e) {
-            $this->log(sprintf('Webhook %s, order %d: could not read session %s back: %s', $type, $orderId, $id, $e->getMessage()), true);
+        $result = (new Sync($this))->sync($orderId, $id, $type, isset($event['id']) ? (string) $event['id'] : '');
+        $this->log(sprintf('Webhook %s, order %d: %s.', $type, $orderId, $result));
+        if ($result === Sync::UNAVAILABLE) {
             $this->answer(503, 'retry_later');
         }
-
-        $taken = (new Sync($this))->applyLocked($orderId, $session, $type, isset($event['id']) ? (string) $event['id'] : '');
-        if ($taken === null) {
-            $this->answer(503, 'busy');
-        }
-
-        $this->log(sprintf('Webhook %s, order %d: %s.', $type, $orderId, $taken ? 'applied' : 'already taken'));
-        $this->answer(200, $taken ? 'received' : 'duplicate');
+        $this->answer(in_array($result, [Sync::BUSY, Sync::FAILED], true) ? 503 : 200, $result);
     }
 
     /**
-     * The cron address (the method's settings show it): reads back the
-     * method's payment pages still on their way, in case a webhook was lost.
+     * The cron address (the method's settings show it): reads back every page
+     * of the method's orders not paid yet, and of those paid in the last two
+     * days, in case a webhook was lost ({@see Records::due()}).
      * Its key is made from the secret key, so nobody without it can make the
      * store call Orboni.
      */
@@ -537,26 +585,20 @@ class plgVmPaymentOrboni extends vmPSPlugin
             $this->answer(403, 'bad_key');
         }
 
-        $api = new Api(trim((string) $method->secret_key));
         $sync = new Sync($this);
         $read = 0;
-        foreach (Records::open((int) $method->virtuemart_paymentmethod_id, self::CRON_BATCH) as $orderId) {
-            $record = Records::get($orderId);
-            if ($record === null) {
-                continue;
-            }
-            Records::save($orderId, ['checked_at' => time()]);
-            $read++;
-
+        foreach (Records::due((int) $method->virtuemart_paymentmethod_id, self::CRON_BATCH) as $orderId) {
+            // One order that cannot be saved keeps no other waiting.
             try {
-                $session = $api->getSession((string) $record['session_id']);
-            } catch (ApiException $e) {
-                $this->log(sprintf('Order %d: the cron could not read session %s: %s', $orderId, $record['session_id'], $e->getMessage()), true);
-
-                continue;
+                Records::save($orderId, ['checked_at' => time()]);
+                $read++;
+                $result = $sync->check($orderId);
+                if (in_array($result, [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true)) {
+                    $this->log(sprintf('Order %d: the cron could not read it all (%s); the next run tries again.', $orderId, $result), true);
+                }
+            } catch (Throwable $e) {
+                $this->log(sprintf('Order %d: the cron could not save it: %s', $orderId, $e->getMessage()), true);
             }
-
-            $sync->applyLocked($orderId, $session);
         }
 
         $this->answer(200, 'read '.$read);
@@ -564,7 +606,8 @@ class plgVmPaymentOrboni extends vmPSPlugin
 
     /**
      * The order in the admin: its payment pages and where the payment stands,
-     * read back first while the order still waits, so what is shown is now.
+     * read back first while the payment may still move, so what is shown is
+     * now.
      */
     public function plgVmOnShowOrderBEPayment($virtuemart_order_id, $virtuemart_paymentmethod_id)
     {
@@ -579,14 +622,18 @@ class plgVmPaymentOrboni extends vmPSPlugin
 
         $method = $this->method((int) $record['virtuemart_paymentmethod_id']);
         $seen = '';
-        if ($method !== null && $record['paid_session'] === '' && $record['session_id'] !== '' && trim((string) $method->secret_key) !== '') {
-            try {
-                $session = (new Api(trim((string) $method->secret_key)))->getSession((string) $record['session_id']);
-                (new Sync($this))->applyLocked($orderId, $session);
-                $record = Records::get($orderId);
-                $seen = (isset($session['status']) ? (string) $session['status'] : '').' / '.(isset($session['payment_status']) ? (string) $session['payment_status'] : '');
-            } catch (ApiException $e) {
-                $seen = $e->getMessage();
+        $moving = ($record['paid_session'] === '' && (int) $record['expires_at'] > time() - Sync::OPEN_SECONDS)
+            || (int) $record['settled_at'] > time() - Sync::SETTLED_SECONDS;
+        if ($method !== null && $moving && $record['session_id'] !== '' && trim((string) $method->secret_key) !== '') {
+            $sync = new Sync($this);
+            $result = $sync->check($orderId);
+            $record = Records::get($orderId) ?: $record;
+            $session = isset($sync->read[$record['session_id']]) ? $sync->read[$record['session_id']] : [];
+            $seen = $session !== []
+                ? (isset($session['status']) ? (string) $session['status'] : '').' / '.(isset($session['payment_status']) ? (string) $session['payment_status'] : '')
+                : '';
+            if (in_array($result, [Sync::BUSY, Sync::UNAVAILABLE, Sync::FAILED], true)) {
+                $seen = ($seen !== '' ? $seen.' — ' : '').Text::_('PLG_VMPAYMENT_ORBONI_BE_UNREAD');
             }
         }
 
